@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 运行时生成，不进仓库
+pet_state.json
+gateway/gateway-run.log
+gateway/gateway-run.pid
+
+# 敏感：账号会话与本地 key，绝对不要提交
+gateway/cookies-muse.txt
+gateway/gateway-api-key.txt
+cookies*.txt

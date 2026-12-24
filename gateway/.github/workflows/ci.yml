@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest tests -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t muse-gateway .
+      - name: Smoke test (container starts, guard fails closed, key generated)
+        run: |
+          printf '# Netscape HTTP Cookie File\n.metaservices.apple.com\tTRUE\t/\tTRUE\t0\tplaceholder\tplaceholder\n' > cookies-smoke.txt
+          docker run -d --name smoke -p 127.0.0.1:18081:18081 \
+            -e MUSE_COOKIES=/app/cookies-muse.txt \
+            -e MUSE_STATE_DIR=/app/state \
+            -v "$PWD/cookies-smoke.txt:/app/cookies-muse.txt:ro" \
+            muse-gateway
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/healthz || true)
+            [ "$code" != "000" ] && break
+            sleep 1
+          done
+          echo "healthz sem key: HTTP $code"
+          test "$code" = "401"
+          key=$(docker exec smoke cat /app/state/gateway-api-key.txt)
+          test -n "$key"
+          echo "key gerada no volume de estado: OK (${#key} chars)"
+          docker rm -f smoke > /dev/null
+          rm -f cookies-smoke.txt

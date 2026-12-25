@@ -1,9 +1,9 @@
 @echo off
 chcp 936 >nul
 cd /d "%~dp0"
-title 杰西卡 V4 - Muse 网关版
+title 杰西卡 V7 - Muse 网关版
 echo ==========================================
-echo    杰西卡 V4 - 接上 Muse 网关
+echo    杰西卡 V7 - 接上 Muse 网关
 echo ==========================================
 echo.
 
@@ -34,7 +34,7 @@ if not exist "gateway\cookies-muse.txt" (
 )
 
 echo [3/3] 启动桌宠
-start "" pythonw "jessica_pet_v4.py"
+start "" pythonw "jessica_pet_v7.py"
 echo.
 echo 桌宠应该在右下角了。网关状态看「查看网关状态.bat」。
 timeout /t 3 >nul

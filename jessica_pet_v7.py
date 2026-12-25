@@ -22,15 +22,19 @@ import json
 import os
 import queue
 import random
+import subprocess
 import sys
 import threading
 import time
 import datetime
 import traceback
+import urllib.request
+import urllib.parse
 from collections import OrderedDict
 
 import tkinter as tk
-from PIL import Image, ImageTk
+from tkinter import simpledialog, filedialog, messagebox
+from PIL import Image, ImageOps, ImageTk
 
 try:
     from muse_watch import MuseWatcher
@@ -61,6 +65,9 @@ except Exception:
 BASE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(BASE, "pet_config.json")
 STATE = os.path.join(BASE, "pet_state.json")
+_inst = os.environ.get("JESSICA_INSTANCE")         # 多只同屏时各用各的存档
+if _inst:
+    STATE = os.path.join(BASE, "pet_state_%s.json" % _inst)
 KEY = "#ff00ff"                                    # 色键（洋红）
 IS_WIN = sys.platform == "win32"
 
@@ -80,9 +87,12 @@ def load_state():
 
 
 def save_state(d):
+    """合并写：只更新传进来的键，不清掉好感度、陪伴天数等其他字段。"""
     try:
+        cur = load_state()
+        cur.update(d)
         with open(STATE, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False, indent=2)
+            json.dump(cur, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
@@ -96,27 +106,28 @@ class AnimBank:
         self.size = int(cfg["窗口"]["缩放像素"])
         self.cache = OrderedDict()
 
-    def get(self, name):
+    def get(self, name, transform="none"):
         spec = self.cfg["动画"].get(name)
         if not spec:
             spec = self.cfg["动画"]["idle"]
             name = "idle"
 
-        if name in self.cache:
-            self.cache.move_to_end(name)
-            return self.cache[name]
+        key = (name, transform)
+        if key in self.cache:
+            self.cache.move_to_end(key)
+            return self.cache[key]
 
-        frames = self._load(spec)
+        frames = self._load(spec, transform)
         if not frames:                              # 解码失败就退回 idle
             if name != "idle":
-                return self.get("idle")
+                return self.get("idle", "none")
             return []
-        self.cache[name] = frames
-        while len(self.cache) > 3:                  # 只留三组，够用且省内存
+        self.cache[key] = frames
+        while len(self.cache) > 5:                  # 多方向也缓存，够用且省内存
             self.cache.popitem(last=False)
         return frames
 
-    def _load(self, spec):
+    def _load(self, spec, transform="none"):
         """两种素材都支持：目录里的 PNG 序列（带 alpha，推荐），或单个 GIF。"""
         out = []
         d = spec.get("目录")
@@ -126,7 +137,7 @@ class AnimBank:
                 return []
             for fn in sorted(os.listdir(folder)):
                 if fn.lower().endswith((".png", ".webp")):
-                    out.append(self._to_photo(Image.open(os.path.join(folder, fn))))
+                    out.append(self._to_photo(Image.open(os.path.join(folder, fn)), transform))
             return out
 
         path = os.path.join(BASE, spec.get("文件", ""))
@@ -135,7 +146,7 @@ class AnimBank:
         im = Image.open(path)
         try:
             while True:
-                out.append(self._to_photo(im))
+                out.append(self._to_photo(im, transform))
                 im.seek(im.tell() + 1)
         except EOFError:
             pass
@@ -143,13 +154,22 @@ class AnimBank:
             traceback.print_exc()
         return out
 
-    def _to_photo(self, im):
+    def _to_photo(self, im, transform="none"):
         f = im.convert("RGBA")
         if f.size != (self.size, self.size):
             f = f.resize((self.size, self.size), Image.LANCZOS)
         # alpha 硬化：半透明边缘切成全透/全不透，避免和色键混出色边
         a = f.split()[3].point(lambda v: 255 if v >= 110 else 0)
         f.putalpha(a)
+        # 朝向变换：mirror 水平翻转，rot90 顺时针 90 度（爬墙），rot180 倒挂（天花板）
+        if transform == "flip":
+            f = ImageOps.mirror(f)
+        elif transform == "rot90":
+            f = f.rotate(-90, expand=False)
+        elif transform == "rot180":
+            f = f.rotate(180, expand=False)
+        elif transform == "rot270":
+            f = f.rotate(90, expand=False)
         bg = Image.new("RGBA", f.size, (255, 0, 255, 255))
         bg.alpha_composite(f)
         return ImageTk.PhotoImage(bg.convert("RGB"))
@@ -259,6 +279,10 @@ class PetApp:
         self.watcher = MuseWatcher()
         self.cmds = CmdQueue()
         self.model = MuseModel(self.cfg) if MuseModel else None
+        self.pomodoro_end = 0.0
+        self.clip_last = ""
+        self.plugins = []
+        self.lang = str(self.cfg.get("语言", "zh"))
         gw = self.cfg.get("网关", {}) or {}
         self.gateway_port = int(gw.get("端口", 18081))
         self.gateway_auto = bool(gw.get("自动启动", True))
@@ -276,10 +300,15 @@ class PetApp:
         self.force_state = None          # /state 强制状态
 
         self._build_window()
+        self._init_engine()
         self._start_ipc()
+        self._load_plugins()
         self.root.after(40, self._tick)
         self.root.after(100, self._drain)
         self.root.after(60_000, self._exam_check)
+        self.root.after(60_000, self._health_check)
+        if self.cfg.get("剪贴板翻译", {}).get("开启"):
+            self.root.after(3000, self._clip_watch)
         if self.gateway_auto:
             self.root.after(900, self._ensure_gateway)
 
@@ -332,35 +361,502 @@ class PetApp:
         self.root.geometry("+%d+%d" % (x, y))
 
     # ---------------- 交互
+    def _init_engine(self):
+        """Shimeji 式行为引擎：让桌宠真的会走、会爬墙、会被抛出去。"""
+        self.engine = None
+        self.engine_allow_move = True
+        self._last_engine_t = time.time()
+        self._engine_transform = "none"
+        self._last_geo = None
+        spec = self.cfg.get("行为引擎", {}) or {}
+        if not spec.get("开启", True):
+            return
+        try:
+            from pet_engine import PetEngine
+        except Exception:
+            traceback.print_exc()
+            return
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        bar = int(spec.get("任务栏高度", 48))
+        eng = PetEngine((0, 0, sw, sh - bar), self.bank.size)
+        try:                                   # 从上次的位置起步，别一启动就跳走
+            x0, y0 = self.saved.get("x"), self.saved.get("y")
+            if x0 is not None and y0 is not None:
+                eng.x = min(max(float(x0), eng.left), eng.right)
+                eng.y = min(max(float(y0), eng.top), eng.bottom)
+        except Exception:
+            pass
+        self.engine = eng
+        self.engine_allow_move = bool(spec.get("允许移动窗口", True))
+        if spec.get("入场从天而降", True):        # Shimeji 的 summon：从屏幕顶上掉下来
+            eng.state = "fall"
+            eng.transform = "none"
+            eng.y = eng.top
+            eng.x = eng.rng.uniform(eng.left + 40, max(eng.left + 41, eng.right - 40))
+            eng.vy = 260.0
+            eng.timer = 999.0
+
+    def _spawn_second(self):
+        """再叫一只：独立进程 + 独立存档，两只不会抢同一个 pet_state.json。"""
+        try:
+            script = os.path.join(BASE, "jessica_pet_v7.py")
+            env = dict(os.environ)
+            env["JESSICA_INSTANCE"] = str(int(time.time()) % 100000)
+            subprocess.Popen(
+                [sys.executable, script], cwd=BASE, env=env,
+                creationflags=(0x00000008 if IS_WIN else 0),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self.say("又喊了一只来陪我")
+        except Exception:
+            traceback.print_exc()
+            self.say("没喊动，第二只起不来")
+
+    def _engine_step(self, now):
+        dt = now - self._last_engine_t
+        self._last_engine_t = now
+        try:
+            mouse = (self.root.winfo_pointerx(), self.root.winfo_pointery())
+        except Exception:
+            mouse = None
+        self.engine.update(dt, mouse=mouse, allow_move=self.engine_allow_move)
+        x, y = self.engine.bounds()
+        if (x, y) != self._last_geo:
+            self.root.geometry("+%d+%d" % (x, y))
+            self._last_geo = (x, y)
+        self._engine_transform = self.engine.transform
+
     def _on_press(self, e):
         self.drag_off = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
         self.dragging = False
+        if self.engine:
+            self.engine.begin_drag()
 
     def _on_drag(self, e):
         self.dragging = True
-        self.root.geometry("+%d+%d" % (e.x_root - self.drag_off[0], e.y_root - self.drag_off[1]))
+        x = e.x_root - self.drag_off[0]
+        y = e.y_root - self.drag_off[1]
+        self.root.geometry("+%d+%d" % (x, y))
+        self._last_geo = (x, y)
+        if self.engine:
+            self.engine.drag_to(x, y)
 
     def _on_release(self, e):
         if self.dragging:
-            save_state({"x": self.root.winfo_x(), "y": self.root.winfo_y()})
+            if self.engine:
+                self.engine.end_drag()
+            else:
+                save_state({"x": self.root.winfo_x(), "y": self.root.winfo_y()})
             if random.random() < 0.3:
                 self.say(random.choice(self.cfg["台词"]["拖拽完"]))
         else:
+            if self.engine:
+                self.engine.cancel_drag()
+                self.engine.pause(3.5)
             self._play_override("interact", 3500)
-            words = self.cfg["台词"]["点一下"]
+            words = (self.cfg.get("多语言台词", {}) or {}).get(self.lang) or self.cfg["台词"]["点一下"]
             if words:
                 self.say(random.choice(words))
+            self._add_affection(1)
+
+    # ---------------- 陪伴感：好感度 / 成就
+    def _affection(self):
+        try:
+            return int(self.saved.get("好感度", 0))
+        except Exception:
+            return 0
+
+    def _add_affection(self, n=1):
+        s = load_state()
+        try:
+            s["好感度"] = int(s.get("好感度", 0)) + n
+        except Exception:
+            s["好感度"] = n
+        if not s.get("首次启动"):
+            s["首次启动"] = datetime.date.today().isoformat()
+        save_state(s)
+        self.saved = load_state()
+        lv = s["好感度"]
+        for th, line in (self.cfg.get("好感度", {}).get("解锁台词", {}) or {}).items():
+            try:
+                if int(th) == lv:
+                    self.say(line, 7000)
+            except Exception:
+                pass
+
+    def _achievements_text(self):
+        first = self.saved.get("首次启动")
+        if not first:
+            first = datetime.date.today().isoformat()
+            save_state({"首次启动": first})
+        try:
+            days = (datetime.date.today() - datetime.date.fromisoformat(first)).days + 1
+        except Exception:
+            days = 1
+        return "陪伴第 %d 天，好感度 %d" % (days, self._affection())
+
+    # ---------------- 天气
+    def _weather(self):
+        city = str((self.cfg.get("天气", {}) or {}).get("城市", "Zhuhai"))
+
+        def work():
+            try:
+                url = "https://wttr.in/%s?format=%%l:+%%c+%%t+%%h" % urllib.parse.quote(city)
+                req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
+                with urllib.request.urlopen(req, timeout=12) as r:
+                    txt = r.read().decode("utf-8", "replace").strip()
+                self.cmds.put(("say", {"text": txt[:120] or "天气没数据", "ms": 9000}))
+            except Exception:
+                self.cmds.put(("say", {"text": "天气查不到，网络不通呢", "ms": 6000}))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------------- 番茄钟
+    def _pomodoro_start(self):
+        mins = int((self.cfg.get("番茄钟", {}) or {}).get("专注分钟", 25))
+        self.pomodoro_end = time.time() + mins * 60
+        self.say("专注 %d 分钟，我陪你" % mins, 6000)
+        self._play_override("sit", 4000)
+        self.root.after(mins * 60_000, self._pomodoro_done)
+
+    def _pomodoro_done(self):
+        rest = int((self.cfg.get("番茄钟", {}) or {}).get("休息分钟", 5))
+        self.say("专注完成，休息 %d 分钟" % rest, 9000)
+        self._play_override("special", 5000)
+        self._add_affection(5)
+
+    # ---------------- 猜拳
+    def _rps(self):
+        choice = simpledialog.askstring("猜拳", "出什么？石头 / 剪刀 / 布", parent=self.root)
+        if not choice:
+            return
+        choice = choice.strip()
+        mine = random.choice(["石头", "剪刀", "布"])
+        beat = {"石头": "剪刀", "剪刀": "布", "布": "石头"}
+        if choice == mine:
+            res = "平局"
+        elif beat.get(choice) == mine:
+            res = "你赢啦"
+        else:
+            res = "我赢啦，嘿嘿"
+        self.say("我出 %s，%s" % (mine, res), 7000)
+        self._play_override("special", 4000)
+        self._add_affection(3)
+
+    # ---------------- 相册
+    def _photo_memory(self):
+        folder = os.path.join(BASE, (self.cfg.get("相册", {}) or {}).get("文件夹", "photos"))
+        try:
+            imgs = [f for f in os.listdir(folder)
+                    if f.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))]
+        except Exception:
+            imgs = []
+        if not imgs:
+            self.say("把照片放进 photos 文件夹，我随机翻给你看", 7000)
+            return
+        path = os.path.join(folder, random.choice(imgs))
+        try:
+            im = Image.open(path)
+            edge = int((self.cfg.get("相册", {}) or {}).get("最大边", 600))
+            im.thumbnail((edge, edge))
+            photo = ImageTk.PhotoImage(im)
+            win = tk.Toplevel(self.root)
+            win.title("回忆")
+            win.attributes("-topmost", True)
+            lbl = tk.Label(win, image=photo)
+            lbl.image = photo
+            lbl.pack()
+            self.say("还记得这张吗", 5000)
+        except Exception:
+            self.say("这张图打不开呢", 4000)
+
+    # ---------------- 音乐 / ASMR
+    def _play_music(self):
+        folder = os.path.join(BASE, (self.cfg.get("音乐", {}) or {}).get("文件夹", "music"))
+        try:
+            files = [f for f in os.listdir(folder)
+                     if f.lower().endswith((".mp3", ".wav", ".flac", ".m4a", ".ogg"))]
+        except Exception:
+            files = []
+        if not files:
+            self.say("把音乐或 ASMR 放进 music 文件夹，我放给你听", 7000)
+            return
+        path = os.path.join(folder, random.choice(files))
+
+        def work():
+            try:
+                import pygame
+                pygame.mixer.init()
+                pygame.mixer.music.load(path)
+                pygame.mixer.music.play()
+                self.cmds.put(("say", {"text": "播放 " + os.path.basename(path), "ms": 5000}))
+                return
+            except Exception:
+                pass
+            try:
+                if IS_WIN:
+                    os.startfile(path)
+                else:
+                    subprocess.Popen(["xdg-open", path])
+                self.cmds.put(("say", {"text": "用系统播放器打开啦", "ms": 5000}))
+            except Exception:
+                self.cmds.put(("say", {"text": "打不开，装 pygame 我就能直接播", "ms": 6000}))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------------- 换装
+    def _switch_outfit(self, name):
+        outfits = (self.cfg.get("换装", {}) or {}).get("服装", {}) or {}
+        folder = outfits.get(name)
+        if not folder:
+            self.say("没有这套服装", 4000)
+            return
+        p = os.path.join(BASE, folder)
+        if not os.path.isdir(p):
+            self.say("目录 %s 不存在，把素材放进去再选" % folder, 7000)
+            return
+        for _, v in (self.cfg.get("动画", {}) or {}).items():
+            if isinstance(v, dict) and "目录" in v:
+                sub = os.path.basename(str(v["目录"]).rstrip("/"))
+                v["目录"] = (folder + "/" + sub).replace("\\", "/")
+        try:
+            self.bank = AnimBank(self.cfg)
+        except Exception:
+            traceback.print_exc()
+            return
+        self.cfg.setdefault("换装", {})["当前"] = name
+        self.say("换上 %s 啦" % name, 5000)
+        self._play_override("special", 4000)
+
+    # ---------------- 多语言
+    def _set_lang(self, code):
+        self.lang = code
+        lines = (self.cfg.get("多语言台词", {}) or {}).get(code)
+        if lines:
+            self.say(random.choice(lines), 4000)
+
+    # ---------------- 弹幕
+    def _danmaku(self, text="主人加油！"):
+        try:
+            win = tk.Toplevel(self.root)
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            try:
+                win.attributes("-transparentcolor", KEY)
+            except Exception:
+                pass
+            win.configure(bg=KEY)
+            tk.Label(win, text=text, bg=KEY, fg="#ffffff",
+                     font=("Microsoft YaHei", 16, "bold")).pack()
+            sw = win.winfo_screenwidth()
+            y = random.randint(60, 320)
+            state = {"x": sw}
+
+            def move():
+                state["x"] -= 5
+                win.geometry("+%d+%d" % (state["x"], y))
+                if state["x"] > -400:
+                    win.after(16, move)
+                else:
+                    win.destroy()
+
+            move()
+        except Exception:
+            traceback.print_exc()
+
+    # ---------------- 快捷指令
+    def _launch(self, cmd):
+        def work():
+            try:
+                subprocess.Popen(cmd, shell=True)
+                self.cmds.put(("say", {"text": "打开啦", "ms": 3000}))
+            except Exception:
+                self.cmds.put(("say", {"text": "打不开呢", "ms": 3000}))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------------- 插件
+    def _load_plugins(self):
+        c = self.cfg.get("插件", {}) or {}
+        if not c.get("开启", True):
+            return
+        folder = os.path.join(BASE, c.get("文件夹", "plugins"))
+        if not os.path.isdir(folder):
+            return
+        import importlib.util
+        for fn in sorted(os.listdir(folder)):
+            if not fn.endswith(".py") or fn.startswith("_"):
+                continue
+            try:
+                spec = importlib.util.spec_from_file_location(fn[:-3], os.path.join(folder, fn))
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                self.plugins.append(mod)
+            except Exception:
+                traceback.print_exc()
+
+    def _run_plugin(self, mod):
+        try:
+            r = mod.run(self)
+            if r:
+                self.say(str(r)[:200], 6000)
+        except Exception:
+            self.say("插件出错了", 4000)
+
+    # ---------------- 健康提醒
+    def _health_check(self):
+        try:
+            h = self.cfg.get("健康提醒", {}) or {}
+            if h.get("开启") and datetime.datetime.now().minute == 0:
+                self.say("起来活动一下，喝口水", 6000)
+        except Exception:
+            pass
+        self.root.after(60_000, self._health_check)
+
+    # ---------------- 剪贴板翻译（默认关）
+    def _clip_watch(self):
+        try:
+            t = self.root.clipboard_get()
+            if t and t != self.clip_last and len(t) < 500:
+                self.clip_last = t
+                has_en = any("a" <= ch.lower() <= "z" for ch in t)
+                has_cn = any("\u4e00" <= ch <= "\u9fff" for ch in t)
+                if has_en and not has_cn:
+                    threading.Thread(target=self._translate_clip, args=(t,), daemon=True).start()
+        except Exception:
+            pass
+        self.root.after(3000, self._clip_watch)
+
+    def _translate_clip(self, text):
+        if self.model is None or not self.model.available():
+            return
+        try:
+            ok, reply, _ = self.model.chat("把这段英文翻译成中文，只给译文：" + text)
+            if ok and reply:
+                self.cmds.put(("say", {"text": reply[:200], "ms": 9000}))
+        except Exception:
+            pass
+
+    # ---------------- 文件夹整理（会真动文件，必须二次确认）
+    def _organize(self):
+        folder = filedialog.askdirectory(title="选要整理的文件夹", parent=self.root)
+        if not folder:
+            return
+        if not messagebox.askyesno("确认", "会按扩展名把文件移到「%s」子文件夹里，确定？"
+                                   % (self.cfg.get("文件整理", {}) or {}).get("目标文件夹", "整理结果"),
+                                   parent=self.root):
+            return
+        c = self.cfg.get("文件整理", {}) or {}
+        target = c.get("目标文件夹", "整理结果")
+        moved = 0
+        try:
+            for fn in os.listdir(folder):
+                src = os.path.join(folder, fn)
+                if not os.path.isfile(src):
+                    continue
+                ext = os.path.splitext(fn)[1].lower()
+                for cat, exts in (c.get("分类", {}) or {}).items():
+                    if ext in [str(e).lower() for e in exts]:
+                        dest = os.path.join(folder, target, cat)
+                        os.makedirs(dest, exist_ok=True)
+                        dst = os.path.join(dest, fn)
+                        if os.path.exists(dst):
+                            continue
+                        os.replace(src, dst)
+                        moved += 1
+                        break
+        except Exception:
+            traceback.print_exc()
+        self.say("整理好 %d 个文件" % moved, 7000)
+        self._play_override("special", 4000)
+
+    def _toggle_engine(self):
+        if not self.engine:
+            self.say("活动引擎没启动，去看 pet_config.json 里 行为引擎.开启")
+            return
+        self.engine.enabled = not self.engine.enabled
+        self.say("那我自己去转转" if self.engine.enabled else "好，我先待着不动")
+
+    def _engine_do(self, what):
+        eng = self.engine
+        if not eng:
+            self.say("活动引擎没启动，去看 pet_config.json 里 行为引擎.开启")
+            return
+        eng.enabled = True
+        eng._pause_until = 0.0
+        if what == "walk":
+            eng.state = "walk"
+            eng.vx = eng.rng.choice((-1, 1)) * 60.0
+            eng.facing = 1 if eng.vx > 0 else -1
+            eng.timer = 6.0
+        elif what == "climb":
+            eng.start_climb()
+        elif what == "chase":
+            eng.state = "chase"
+            eng.timer = 6.0
+        elif what == "drop":
+            eng._drop()
+        elif what == "ground":
+            eng._to_ground()
 
     def _menu(self, e):
         m = tk.Menu(self.root, tearoff=0)
-        m.add_command(label="下一场考试", command=lambda: self.say(self._next_exam_text()))
-        m.add_command(label="看动作",     command=lambda: self._play_override("special", 4000))
-        m.add_command(label="让她睡觉",   command=lambda: self._sleep())
-        m.add_command(label="醒来",       command=lambda: self._wake())
+        m.add_command(label="下一场考试/日程", command=lambda: self.say(self._next_exam_text(), 9000))
+        m.add_command(label="天气", command=self._weather)
         m.add_separator()
         m.add_command(label="跟她聊天…",      command=self._chat_dialog)
         m.add_command(label="跟 Muse 说句话…", command=self._ask_dialog)
         m.add_command(label="连上 Muse 网关", command=self._gateway_click)
+        m.add_separator()
+        m.add_command(label="番茄钟开始", command=self._pomodoro_start)
+        m.add_command(label="猜拳",       command=self._rps)
+        m.add_command(label="相册回忆",   command=self._photo_memory)
+        m.add_command(label="播放音乐/ASMR", command=self._play_music)
+        m.add_separator()
+        m.add_command(label="好感度/成就", command=lambda: self.say(self._achievements_text(), 7000))
+
+        outfit_menu = tk.Menu(m, tearoff=0)
+        for name in ((self.cfg.get("换装", {}) or {}).get("服装", {}) or {}):
+            outfit_menu.add_command(label=name, command=lambda n=name: self._switch_outfit(n))
+        m.add_cascade(label="换装", menu=outfit_menu)
+
+        lang_menu = tk.Menu(m, tearoff=0)
+        for code, label in [("zh", "中文"), ("en", "English"), ("ja", "日本語")]:
+            lang_menu.add_command(label=label, command=lambda c=code: self._set_lang(c))
+        m.add_cascade(label="语言", menu=lang_menu)
+
+        sc = self.cfg.get("快捷指令", {}) or {}
+        if sc:
+            sc_menu = tk.Menu(m, tearoff=0)
+            for name, cmd in sc.items():
+                sc_menu.add_command(label=name, command=lambda c=cmd: self._launch(c))
+            m.add_cascade(label="快捷指令", menu=sc_menu)
+
+        if self.plugins:
+            p_menu = tk.Menu(m, tearoff=0)
+            for p in self.plugins:
+                p_menu.add_command(label=getattr(p, "NAME", p.__name__),
+                                   command=lambda mod=p: self._run_plugin(mod))
+            m.add_cascade(label="插件", menu=p_menu)
+
+        eng_menu = tk.Menu(m, tearoff=0)
+        eng_menu.add_command(label="开启 / 暂停活动", command=self._toggle_engine)
+        eng_menu.add_command(label="走两步", command=lambda: self._engine_do("walk"))
+        eng_menu.add_command(label="去爬墙", command=lambda: self._engine_do("climb"))
+        eng_menu.add_command(label="追鼠标", command=lambda: self._engine_do("chase"))
+        eng_menu.add_command(label="扔一下", command=lambda: self._engine_do("drop"))
+        eng_menu.add_command(label="回地面", command=lambda: self._engine_do("ground"))
+        eng_menu.add_command(label="再叫一只来", command=self._spawn_second)
+        m.add_cascade(label="活动", menu=eng_menu)
+
+        m.add_command(label="弹幕测试", command=lambda: self._danmaku("主人加油！"))
+        m.add_command(label="整理文件夹…", command=self._organize)
+        m.add_separator()
+        m.add_command(label="看动作",     command=lambda: self._play_override("special", 4000))
+        m.add_command(label="让她睡觉",   command=lambda: self._sleep())
+        m.add_command(label="醒来",       command=lambda: self._wake())
+        m.add_separator()
         m.add_command(label="现在什么状态", command=lambda: self.say(self._status_text(), 6000))
         m.add_command(label="Muse 在干嘛",  command=lambda: self.say(self.watcher.summary(), 6000))
         m.add_command(label="打开 Muse",    command=self._open_muse)
@@ -574,12 +1070,22 @@ class PetApp:
                     else:
                         self._apply_env(st)
 
+            # 2.5) 行为引擎：会走、会爬墙、会被扔出去
+            if self.engine and not self.override and not self.dragging:
+                self._engine_step(now)
+
             # 3) 推进帧
             if now >= self.next_frame_at:
-                frames = self.bank.get(self.anim)
+                if self.override:
+                    aname, atf = self.override, "none"
+                elif self.engine and self.env_state not in ("thinking", "awaiting", "error"):
+                    aname, atf = self.engine.anim_hint, self.engine.transform
+                else:
+                    aname, atf = self.anim, "none"
+                frames = self.bank.get(aname, atf)
                 if frames:
                     self.label.config(image=frames[self.frame_idx % len(frames)])
-                    spec = self._anim_spec(self.anim)
+                    spec = self._anim_spec(aname)
                     self.next_frame_at = now + spec.get("帧间隔毫秒", 80) / 1000.0
                     self.frame_idx += 1
                     if not spec.get("循环", True) and self.frame_idx >= len(frames):
@@ -619,12 +1125,24 @@ class PetApp:
 
     # ---------------- 考试
     def _next_exam(self):
+        """考试和日程一起算，取时间最近的那条（不依赖配置里的书写顺序）。"""
         now = datetime.datetime.now()
-        for ex in self.cfg["考试"]:
-            dt = datetime.datetime.strptime(ex["时刻"], "%Y-%m-%d %H:%M")
-            if dt > now:
-                return ex["名称"], dt
-        return None, None
+        best = (None, None)
+        for ex in list(self.cfg.get("考试", []) or []) + list(self.cfg.get("日程", []) or []):
+            if not isinstance(ex, dict):
+                continue
+            raw = ex.get("时刻") or ex.get("时间")
+            if not raw:
+                continue
+            try:
+                dt = datetime.datetime.strptime(str(raw), "%Y-%m-%d %H:%M")
+            except Exception:
+                continue
+            if dt <= now:
+                continue
+            if best[1] is None or dt < best[1]:
+                best = (str(ex.get("名称", "安排")), dt)
+        return best
 
     def _next_exam_text(self):
         name, dt = self._next_exam()
